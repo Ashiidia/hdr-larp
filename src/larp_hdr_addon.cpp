@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -178,6 +179,7 @@ enum ShaderAbi : uint8_t {
     kAbiLmbT252       = 2, // b0/space0 (compact ud[0]), t252 packed shifts (no t253), global s0..s26
     kAbiVodkaPromoted = 3, // b128..b130/t128..t130 space1 + t0..tN space2 promoted bindings, s0..s2
     kAbiTequilaPromoted = 4, // PS_Composite only: as Vodka, plus the B+160 vignette LUT at t6 (later tN are one higher)
+    kAbiLmbPc         = 5, // LMB 0.9+ PC bindless: universal root (b0..b14, b13/space50 built in), view IDs in b4/b5 or t0..t20 space4
 };
 
 struct LayoutInfo {
@@ -275,6 +277,7 @@ std::atomic<uint64_t> g_comp_draw_count{0};
 std::atomic<uint64_t> g_pq_draw_count{0};
 std::atomic<uint64_t> g_ui_draw_count{0};
 std::atomic<uint64_t> g_planes_ui_draw_count{0};
+std::atomic<bool> g_lmb_pc_unknown{false};
 std::atomic<uint32_t> g_detected_heap_view_slot{606783u};
 std::atomic<bool>     g_host_no_gradient{false};
 std::atomic<bool>     g_host_no_overlay{false};
@@ -466,6 +469,8 @@ struct DxilAnalysis {
     bool uses_resource_heap = false;
     bool has_discard = false;     // promoted space1/space2 ABI only
     bool has_vignette_lut = false; // promoted space1/space2 ABI only: B+160 bound at t6 (Tequila)
+    bool has_pc_ids = false;      // LMB 0.9+ PC bindless: b5/space0 pass ID block + heap indexing
+    uint64_t pc_fingerprint = 0;  // PC bindless only: lmb_pc_fingerprint() of build_renodx_shader.py
     uint32_t vodka_3d_mask = 0;
     uint32_t heap_view_slot = 0;
 };
@@ -562,6 +567,7 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                         if (kind == 2u && space == 3u && lo == 0u) out.has_space3_a = true;
                         else if (kind == 2u && space == 3u && lo == 1u) out.has_space3_b = true;
                         else if (kind == 2u && space == 50u && lo == 13u) out.has_b13_s50 = true;
+                        else if (kind == 2u && space == 0u && lo == 5u) out.has_pc_ids = true;
                         else if (kind == 2u && space == 1u && lo == 128u) out.has_vk_cb128 = true;
                         else if (kind == 2u && space == 2u) out.has_lmb_space2_cbv = true;
                         else if (kind == 4u && space == 1u && lo == 252u) out.has_t252 = true;
@@ -578,6 +584,7 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
             }
         }
     }
+    out.has_pc_ids = out.has_pc_ids && out.uses_resource_heap;
     if (!bc || bc_sz < 4u) return out;
 
     // dxc writes a zero integer as CST_CODE_NULL and ResBind / ResourceProperties as abbreviated arrays; larp-shader's own
@@ -613,6 +620,9 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
     std::unordered_map<int64_t, uint32_t> vk_s2_handle_reg;
     std::unordered_map<int64_t, uint32_t> lmb_s4_handle_reg;
     std::unordered_map<int64_t, uint32_t> sampler_handle_reg;
+    // PC bindless: where each view's ID comes from, as (bank << 24) | (dword or register << 8); bank 0x54 is t<n> space4
+    std::unordered_map<int64_t, uint32_t> pc_cbv_resbind, pc_cbv_handle, pc_load, pc_id, pc_handle, pc_kind;
+    std::set<uint32_t> pc_views;
     std::unordered_map<int64_t, bool> tex2d_handles;
     std::unordered_map<int64_t, bool> tex3d_handles;
     uint32_t vodka_3d_mask = 0;
@@ -801,12 +811,16 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                                     lmb_s4_resbind[cur_cid] = static_cast<uint32_t>(r0);
                                 }
                                 // %dx.types.ResBind { i32 reg, i32 reg, i32 0, i8 3 } (Sampler s<reg>, space0)
+                                if (out.has_pc_ids && (r0 == 4 || r0 == 5) && r1 == r0 && r2 == 0 && r3 == 2) {
+                                    pc_cbv_resbind[cur_cid] = static_cast<uint32_t>(r0);
+                                }
                                 if (r0 >= 0 && r0 < 32 && r1 == r0 && r2 == 0 && r3 == 3) {
                                     sampler_resbind[cur_cid] = static_cast<uint32_t>(r0);
                                 }
                             } else if (rec.size() == 2u) {
                                 // %dx.types.ResourceProperties { i32 kind, ... } (2=Texture2D, 4=Texture3D)
                                 const int32_t kind_id = get_sc(rec[0]);
+                                if (out.has_pc_ids && kind_id >= 1 && kind_id <= 12) pc_kind[cur_cid] = static_cast<uint32_t>(kind_id);
                                 if (kind_id == 2) {
                                     resprop_2d[cur_cid] = true;
                                 } else if (kind_id == 4) {
@@ -835,7 +849,7 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                                 else if (hv_candidate != c) { ++hv_count; }
                             }
                         }
-                    } else if (code == 34u && (!hv_const_ids.empty() || out.has_space3_b || out.has_lmb_space4 || out.has_lmb_space2_cbv || (out.has_vk_cb128 && out.has_vk_space2)) && rec.size() >= 5u) {
+                    } else if (code == 34u && (!hv_const_ids.empty() || out.has_space3_b || out.has_lmb_space4 || out.has_lmb_space2_cbv || out.has_pc_ids || (out.has_vk_cb128 && out.has_vk_space2)) && rec.size() >= 5u) {
                         // FUNC_CODE_INST_CALL: track b1 space3, Vodka space2, LMB 0.8+ space4/sample, and createHandleFromHeap
                         const size_t fn_pos = (rec[1] & (1ULL << 15)) ? 3u : 2u;
                         const size_t arg_base = fn_pos + 1u;
@@ -845,6 +859,33 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                             auto it_op = small_consts.find(a0);
                             if (it_op != small_consts.end()) {
                                 const int32_t dxop = it_op->second;
+                                if (out.has_pc_ids) {
+                                    const int64_t a2 = (arg_base + 3u <= rec.size()) ? fn_inst_idx - static_cast<int64_t>(rec[arg_base + 2u]) : -1;
+                                    auto pass_on = [&](std::unordered_map<int64_t, uint32_t> &from, std::unordered_map<int64_t, uint32_t> &to) {
+                                        auto it = from.find(a1);
+                                        if (it != from.end()) to[fn_inst_idx] = uint32_t{it->second};
+                                    };
+                                    if (dxop == 217) { // createHandleFromBinding
+                                        pass_on(pc_cbv_resbind, pc_cbv_handle);
+                                        auto it_t = lmb_s4_resbind.find(a1);
+                                        if (it_t != lmb_s4_resbind.end()) pc_handle[fn_inst_idx] = (0x54u << 24) | (it_t->second << 8);
+                                    } else if (dxop == 59) { // cbufferLoadLegacy
+                                        auto it_h = pc_cbv_handle.find(a1);
+                                        auto it_r = small_consts.find(a2);
+                                        if (it_h != pc_cbv_handle.end() && it_r != small_consts.end())
+                                            pc_load[fn_inst_idx] = (it_h->second << 24) | (static_cast<uint32_t>(it_r->second) << 10);
+                                    } else if (dxop == 40) { // UMin(id, 999999)
+                                        pass_on(pc_id, pc_id);
+                                    } else if (dxop == 218) { // createHandleFromHeap
+                                        auto it_i = pc_id.find(a1);
+                                        pc_handle[fn_inst_idx] = (it_i != pc_id.end()) ? it_i->second : 0xFF000000u; // unknown source: never matches
+                                    } else if (dxop == 216) { // annotateHandle
+                                        pass_on(pc_cbv_handle, pc_cbv_handle);
+                                        auto it_h = pc_handle.find(a1);
+                                        auto it_k = pc_kind.find(a2);
+                                        if (it_h != pc_handle.end()) pc_views.insert(it_h->second | (it_k != pc_kind.end() ? it_k->second : 0xFFu));
+                                    }
+                                }
                                 if (dxop == 82) {
                                     out.has_discard = true;
                                 } else if (dxop == 218) {
@@ -919,6 +960,9 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                                 }
                             }
                         }
+                    } else if (code == 26u && out.has_pc_ids && rec.size() >= 2u) {
+                        auto it_l = pc_load.find(fn_inst_idx - static_cast<int64_t>(rec[0]));
+                        if (it_l != pc_load.end() && rec[1] < 4u) pc_id[fn_inst_idx] = it_l->second + (static_cast<uint32_t>(rec[1]) << 8);
                     } else if (code == 26u && out.has_space3_b && rec.size() >= 2u) {
                         // FUNC_CODE_INST_EXTRACTVAL: decode b1 space3 Table B entry = reg * 4 + comp
                         const int64_t agg = fn_inst_idx - static_cast<int64_t>(rec[0]);
@@ -948,7 +992,22 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
     parse_block(parse_block, UINT32_MAX, 2u, 0, r.total_bits);
     out.parsed = !r.eof;
     out.vodka_3d_mask = vodka_3d_mask;
-    if (out.has_vk_cb128 && out.has_vk_space2) {
+    if (out.has_pc_ids) {
+        // LMB 0.9+ PC bindless: the exact set of view IDs names the program, and proves the replacement reads the same ones.
+        std::vector<uint8_t> words;
+        for (const uint32_t v : pc_views) {
+            for (uint32_t i = 0; i < 4u; ++i) words.push_back(static_cast<uint8_t>(v >> (8u * i)));
+        }
+        out.pc_fingerprint = fnv1a64(words.data(), words.size());
+        for (const auto &layout : kLmbPcCompositeLayouts) {
+            if (layout.fingerprint != out.pc_fingerprint) continue;
+            out.has_comp_sig = true;
+            out.has_dm = (layout.variant_flags & 1u) != 0u;
+            out.has_nmb = (layout.variant_flags & 2u) != 0u;
+            out.has_mlut = (layout.variant_flags & 4u) != 0u;
+            out.has_noise = (layout.variant_flags & 8u) != 0u;
+        }
+    } else if (out.has_vk_cb128 && out.has_vk_space2) {
         // Vodka 0.8+ Promoted space1/space2 ABI: exact 32-bit Texture3D bitmask identifies all 12 PS_Composite variants
         out.has_dm = out.has_nmb = out.has_mlut = out.has_noise = false;
         // Tequila also binds the B+160 vignette LUT (Texture1D) at t6, below every Texture3D, so its mask is Vodka's
@@ -2340,6 +2399,29 @@ void select_composite_dxil(uint8_t variant_flags, uint8_t abi, const void *&out_
                 default: out_code = kRenoDxCompPlainTequila; out_size = sizeof(kRenoDxCompPlainTequila); break;
             }
         }
+    } else if (abi == kAbiLmbPc) {
+        if (variant_flags & 4u) {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompMLUTDMLmbPc; out_size = sizeof(kRenoDxCompMLUTDMLmbPc); break;
+                case 2u: out_code = kRenoDxCompMLUTNMBLmbPc; out_size = sizeof(kRenoDxCompMLUTNMBLmbPc); break;
+                case 3u: out_code = kRenoDxCompMLUTNMBDMLmbPc; out_size = sizeof(kRenoDxCompMLUTNMBDMLmbPc); break;
+                default: out_code = kRenoDxCompMLUTLmbPc; out_size = sizeof(kRenoDxCompMLUTLmbPc); break;
+            }
+        } else if (variant_flags & 8u) {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompNoiseDMLmbPc; out_size = sizeof(kRenoDxCompNoiseDMLmbPc); break;
+                case 2u: out_code = kRenoDxCompNoiseNMBLmbPc; out_size = sizeof(kRenoDxCompNoiseNMBLmbPc); break;
+                case 3u: out_code = kRenoDxCompNoiseNMBDMLmbPc; out_size = sizeof(kRenoDxCompNoiseNMBDMLmbPc); break;
+                default: out_code = kRenoDxCompNoiseLmbPc; out_size = sizeof(kRenoDxCompNoiseLmbPc); break;
+            }
+        } else {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompDMLmbPc; out_size = sizeof(kRenoDxCompDMLmbPc); break;
+                case 2u: out_code = kRenoDxCompNMBLmbPc; out_size = sizeof(kRenoDxCompNMBLmbPc); break;
+                case 3u: out_code = kRenoDxCompNMBDMLmbPc; out_size = sizeof(kRenoDxCompNMBDMLmbPc); break;
+                default: out_code = kRenoDxCompPlainLmbPc; out_size = sizeof(kRenoDxCompPlainLmbPc); break;
+            }
+        }
     } else {
         RDX_PICK_COMP(kRenoDxComp)
     }
@@ -2435,6 +2517,10 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
             // 4. Universal DXBC ISG1/OSG1 + DXIL bitcode analyzer for any larp fork (exact DM/NMB/MLUT/Noise + heap_view_slot)
             if (!matched && matches_composite_dxbc_signature(shader->code, sz)) {
                 const DxilAnalysis dx = analyze_ps_dxil(shader->code, sz);
+                if (dx.has_pc_ids && !dx.has_comp_sig && !dx.has_discard && !g_lmb_pc_unknown.exchange(true, std::memory_order_relaxed)) {
+                    log_warn("PS_Composite uses an unknown LMB PC bindless layout (size=%zu, fingerprint=0x%016llX); not replaced. This LMB version needs a larp-hdr update.",
+                             sz, static_cast<unsigned long long>(dx.pc_fingerprint));
+                }
                 if (dx.parsed && dx.has_comp_sig) {
                     matched = true;
                     kind = kShaderComposite;
@@ -2475,7 +2561,7 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
                 }
                 if (kind == kShaderComposite && dx_info.has_comp_sig &&
                     !(dx_info.has_vk_cb128 && dx_info.has_vk_space2) &&
-                    !dx_info.has_lmb_space2_cbv) {
+                    !dx_info.has_lmb_space2_cbv && !dx_info.has_pc_ids) {
                     if (!dx_info.has_grad_const && !g_host_no_gradient.exchange(true, std::memory_order_relaxed)) {
                         log_info("Auto-detected host LARP_NO_SCREEN_GRADIENT in PS_Composite; preserving screen-gradient strip.");
                     }
@@ -2492,6 +2578,11 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
         // Tequila's quad-mask pixel programs share these signatures but lay out their user data differently and discard
         // pixels, which the replacements do not. They only draw world passes; leave them alone.
         if (dx_info.parsed && dx_info.has_vk_cb128 && dx_info.has_vk_space2 && dx_info.has_discard) return false;
+        // The same goes for LMB's PC bindless quad programs. A bindless PQ or UI program with another layout stays the host's:
+        // a replacement for a different root signature would only make LMB refuse the pipeline.
+        if (dx_info.has_pc_ids && (!dx_info.parsed || dx_info.has_discard || kind == kShaderUiHdr ||
+                                   (kind == kShaderComposite && !dx_info.has_comp_sig) ||
+                                   (kind == kShaderPqOutput && dx_info.pc_fingerprint != kLmbPcPqLayout))) return false;
 
         LayoutInfo linfo{};
         {
@@ -2508,7 +2599,9 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
         // Determine exact replacement ABI from the incoming shader's own PSV0 resource bindings
         uint8_t abi = linfo.abi;
         if (dx_info.parsed) {
-            if (dx_info.has_vk_cb128 && dx_info.has_vk_space2) {
+            if (dx_info.has_pc_ids) {
+                abi = kAbiLmbPc;
+            } else if (dx_info.has_vk_cb128 && dx_info.has_vk_space2) {
                 abi = (kind == kShaderComposite && dx_info.has_vignette_lut) ? kAbiTequilaPromoted : kAbiVodkaPromoted;
             } else if (kind == kShaderComposite) {
                 if (dx_info.has_space3_a && dx_info.has_space3_b) abi = kAbiLmbUldc;
@@ -2527,7 +2620,10 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
         }
 
         if (kind == kShaderPqOutput) {
-            if (abi == kAbiVodkaPromoted) {
+            if (abi == kAbiLmbPc) {
+                shader->code = kRenoDxPq6c94LmbPc;
+                shader->code_size = sizeof(kRenoDxPq6c94LmbPc);
+            } else if (abi == kAbiVodkaPromoted) {
                 shader->code = kRenoDxPq6c94Vodka;
                 shader->code_size = sizeof(kRenoDxPq6c94Vodka);
             } else if (abi == kAbiLmbUldc) {
@@ -2899,6 +2995,10 @@ bool on_draw(reshade::api::command_list *cmd_list, uint32_t, uint32_t, uint32_t,
     return false;
 }
 
+bool on_draw_indirect(reshade::api::command_list *cmd_list, reshade::api::indirect_command type, reshade::api::resource, uint64_t, uint32_t, uint32_t) {
+    if (type == reshade::api::indirect_command::dispatch || type == reshade::api::indirect_command::dispatch_rays) return false;
+    return on_draw(cmd_list, 0, 0, 0, 0);
+}
 bool on_draw_indexed(reshade::api::command_list *cmd_list, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {
     auto *st = cmd_list ? cmd_list->get_private_data<ActiveCmdPso>() : nullptr;
     if (st && st->active && st->is_root_cbv &&
@@ -3051,7 +3151,8 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
     const char *abi_tag = (active_abi == kAbiLmbUldc) ? " [LMB ULDC]"
                         : ((active_abi == kAbiLmbT252) ? " [LMB]"
                         : ((active_abi == kAbiVodkaPromoted) ? " [Vodka]"
-                        : ((active_abi == kAbiTequilaPromoted) ? " [Tequila]" : "")));
+                        : ((active_abi == kAbiTequilaPromoted) ? " [Tequila]"
+                        : ((active_abi == kAbiLmbPc) ? " [LMB Bindless]" : ""))));
     if (g_host_b13_too_small.load(std::memory_order_relaxed)) {
         ImGui::TextColored(ImVec4(1.00f, 0.35f, 0.25f, 1.0f),
                            "WARNING: Host built-in hdr_tonemap is active (<30 DW) - set hdr_tonemap = off & restart!");
@@ -3516,6 +3617,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
             reshade::register_event<reshade::addon_event::push_descriptors>(on_push_descriptors);
             reshade::register_event<reshade::addon_event::draw>(on_draw);
             reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
+            reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(on_draw_indirect);
             reshade::register_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
             reshade::register_overlay("RenoDX", draw_renodx_overlay);
             reshade::register_overlay(nullptr, draw_renodx_overlay);
@@ -3524,6 +3626,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
             reshade::unregister_overlay("RenoDX", draw_renodx_overlay);
             reshade::unregister_overlay(nullptr, draw_renodx_overlay);
             reshade::unregister_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
+            reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(on_draw_indirect);
             reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
             reshade::unregister_event<reshade::addon_event::draw>(on_draw);
             reshade::unregister_event<reshade::addon_event::push_descriptors>(on_push_descriptors);
