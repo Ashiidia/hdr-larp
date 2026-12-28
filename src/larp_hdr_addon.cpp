@@ -112,7 +112,13 @@ enum ShaderKind : uint8_t {
     kShaderUiHdr          = 2,
     kShaderLarpPlanesUi   = 3,
     kShaderLarpPlanesBase = 4,
+    kShaderTequilaScreen  = 5, // native Tequila/Darner: lays the interface plane over the finished picture (screen.hlsl)
 };
+
+// The host's own compositors: steered through their root constants, with no b13/space50 to bind
+constexpr bool is_host_compositor(uint8_t kind) {
+    return kind == kShaderLarpPlanesUi || kind == kShaderLarpPlanesBase || kind == kShaderTequilaScreen;
+}
 
 struct Config {
     // Display / Swapchain
@@ -278,6 +284,7 @@ std::atomic<uint64_t> g_pq_draw_count{0};
 std::atomic<uint64_t> g_ui_draw_count{0};
 std::atomic<uint64_t> g_planes_ui_draw_count{0};
 std::atomic<bool> g_lmb_pc_unknown{false};
+std::atomic<bool> g_tequila_screen_unknown{false};
 std::atomic<uint32_t> g_detected_heap_view_slot{606783u};
 std::atomic<bool>     g_host_no_gradient{false};
 std::atomic<bool>     g_host_no_overlay{false};
@@ -305,6 +312,8 @@ uint64_t fnv1a64(const void *data, size_t size) {
     }
     return h;
 }
+
+void log_warn(const char *fmt, ...);
 
 uint32_t read_u32_le(const uint8_t *p) {
     uint32_t v = 0;
@@ -355,6 +364,44 @@ bool matches_pq_dxbc_signature(const void *code, size_t code_size) {
 
 bool matches_ui_dxbc_signature(const void *code, size_t code_size) {
     return matches_ps_dxbc_signature(code, code_size, 4000u, 16000u, kUiIsg1Hash, kUiOsg1Hash);
+}
+
+// Native Tequila's and Darner's present pass (native/crates/{tequila,darner}-pc/shaders/screen.hlsl, `texel`). It is ours to steer through its root
+// constants only: the program itself also does letterboxing, HUD scaling, exposure and tint, so it is never replaced.
+struct TequilaScreenEntry {
+    size_t   size;
+    uint64_t hash;
+    uint8_t  word_count; // root constants at b0
+};
+constexpr TequilaScreenEntry kKnownTequilaScreens[] = {
+    {13048u, 0xB7084A701A0BDD5DULL, 21u}, // Tequila 0.8.0, 0.8.1
+    {9432u,  0x7FC3E8DBC7DFCE96ULL, 19u}, // Darner v2026.12.25.01 to v2026.12.28.01
+};
+constexpr uint64_t kTequilaScreenIsg1Hash = 0xBC2963B832ED7E9FULL; // SV_Position alone
+constexpr uint64_t kTequilaScreenOsg1Hash = 0x55E011B9D35F6FBBULL; // SV_Target float4
+
+// Words of that pass's root constants, and the bits of `what`
+constexpr uint32_t kTqWordWhat   = 2u;
+constexpr uint32_t kTqWordWhite  = 3u;  // nits of the interface's white (blended as PQ codes); 0: an SDR window
+constexpr uint32_t kTqWordShines = 16u; // the same where the interface is laid over the picture as light (Tequila alone; Darner's tint is here)
+constexpr uint32_t kTqWordsWithLight = 21u;
+constexpr uint32_t kTqCovered       = 1u;  // there is an interface plane
+constexpr uint32_t kTqUnderIsPlain  = 2u;  // the picture itself is SDR and brought to `white` as well
+constexpr uint32_t kTqOverIsPlain   = 4u;
+constexpr uint32_t kTqInLight       = 32u;
+constexpr uint32_t kTqRenoDx        = 64u; // Tequila's own "RenoDX HDR": `white` is also the paper white of its roll-off
+
+bool matches_tequila_screen_ps(const void *code, size_t code_size, uint32_t layout_words) {
+    if (!matches_ps_dxbc_signature(code, code_size, 6000u, 32768u, kTequilaScreenIsg1Hash, kTequilaScreenOsg1Hash)) return false;
+    const uint64_t h = fnv1a64(code, code_size);
+    for (const auto &entry : kKnownTequilaScreens) {
+        if (code_size == entry.size && h == entry.hash && layout_words == entry.word_count) return true;
+    }
+    if (!g_tequila_screen_unknown.exchange(true, std::memory_order_relaxed)) {
+        log_warn("Host interface compositor looks like Tequila's or Darner's but is an unknown version (size=%zu, hash=0x%016llX, %u constants); UI Brightness will have no effect. This version needs a larp-hdr update.",
+                 code_size, static_cast<unsigned long long>(h), layout_words);
+    }
+    return false;
 }
 
 // Match larp's host 2-plane UI compositor pixel shader (SM 5.x SHEX/SHDR with ST.2084 PQ + BT.709->BT.2020 constants)
@@ -2215,7 +2262,7 @@ void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count,
             } else if ((static_cast<uint32_t>(p.push_constants.visibility) & kPixelBit) != 0u &&
                        p.push_constants.dx_register_index == 0u &&
                        p.push_constants.dx_register_space == 0u &&
-                       p.push_constants.count >= 2u && p.push_constants.count <= 8u) {
+                       p.push_constants.count >= 2u && p.push_constants.count <= 32u) {
                 planes_pc_idx = i;
                 planes_pc_words = p.push_constants.count;
             }
@@ -2736,6 +2783,7 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
             }
         }
         if (is_planes_layout) {
+            const bool small_block = pinfo.word_count <= 8u; // larp's planes.rs; Tequila's present pass has more
             const reshade::api::shader_desc *ps_desc = nullptr;
             bool blend_on = false;
             for (uint32_t i = 0; i < subobject_count; ++i) {
@@ -2747,10 +2795,18 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
                 }
             }
             uint8_t pw_word = 1u, flags_word = 2u;
-            if (ps_desc && ps_desc->code &&
+            const bool is_larp_planes = small_block && ps_desc && ps_desc->code &&
                 matches_larp_planes_ps(ps_desc->code, ps_desc->code_size, pw_word, flags_word) &&
-                pw_word < pinfo.word_count && flags_word < pinfo.word_count && pw_word != flags_word) {
-                const uint8_t pkind = blend_on ? kShaderLarpPlanesUi : kShaderLarpPlanesBase;
+                pw_word < pinfo.word_count && flags_word < pinfo.word_count && pw_word != flags_word;
+            const bool is_tequila_screen = !small_block && ps_desc && ps_desc->code &&
+                matches_tequila_screen_ps(ps_desc->code, ps_desc->code_size, pinfo.word_count);
+            if (is_tequila_screen) {
+                pw_word = static_cast<uint8_t>(kTqWordWhite);
+                flags_word = static_cast<uint8_t>(kTqWordWhat);
+            }
+            if (is_larp_planes || is_tequila_screen) {
+                const uint8_t pkind = is_tequila_screen ? kShaderTequilaScreen
+                                                        : (blend_on ? kShaderLarpPlanesUi : kShaderLarpPlanesBase);
                 bool stored = false;
                 {
                     std::lock_guard<std::mutex> lock(g_pso_write_mutex);
@@ -2773,7 +2829,7 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
                         if (slot == hw) {
                             g_renodx_pso_highwater.store(hw + 1, std::memory_order_release);
                         }
-                        if (blend_on) {
+                        if (pkind != kShaderLarpPlanesBase) {
                             g_planes_ui_pso_count.fetch_add(1, std::memory_order_relaxed);
                         }
                         stored = true;
@@ -2781,7 +2837,7 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
                 }
                 if (stored) {
                     log_info("Hooked host %s compositor PSO (handle=0x%llX, root_param=%u, pw_word=%u, flags_word=%u)",
-                             blend_on ? "2-plane HDR UI" : "base-plane HDR",
+                             is_tequila_screen ? "Tequila/Darner interface" : (blend_on ? "2-plane HDR UI" : "base-plane HDR"),
                              static_cast<unsigned long long>(pipeline.handle),
                              pinfo.param_index, static_cast<unsigned>(pw_word), static_cast<unsigned>(flags_word));
                 }
@@ -2816,7 +2872,7 @@ void on_destroy_pipeline(reshade::api::device *, reshade::api::pipeline pipeline
                 g_pq_pso_count.fetch_sub(1, std::memory_order_relaxed);
             } else if (kind == kShaderUiHdr) {
                 g_ui_pso_count.fetch_sub(1, std::memory_order_relaxed);
-            } else if (kind == kShaderLarpPlanesUi) {
+            } else if (kind == kShaderLarpPlanesUi || kind == kShaderTequilaScreen) {
                 g_planes_ui_pso_count.fetch_sub(1, std::memory_order_relaxed);
             } else if (kind == kShaderLarpPlanesBase) {
                 // No separate counter
@@ -2872,7 +2928,7 @@ void on_bind_pipeline(reshade::api::command_list *cmd_list, reshade::api::pipeli
             const uint8_t kind = g_renodx_psos[i].kind.load(std::memory_order_relaxed);
             const bool is_root_cbv = (g_renodx_psos[i].is_root_cbv.load(std::memory_order_relaxed) != 0u);
             if (cmd_list && layout.handle != 0 && param_idx != UINT32_MAX) {
-                if (kind == kShaderLarpPlanesUi || kind == kShaderLarpPlanesBase) {
+                if (is_host_compositor(kind)) {
                     if (st) {
                         st->layout_handle = layout.handle;
                         st->param_index = param_idx;
@@ -2920,6 +2976,34 @@ void on_push_constants(reshade::api::command_list *cmd_list, reshade::api::shade
     if ((stages & reshade::api::shader_stage::pixel) == static_cast<reshade::api::shader_stage>(0)) return;
     auto *st = cmd_list->get_private_data<ActiveCmdPso>();
     if (!st || !st->active) return;
+
+    if (st->kind == kShaderTequilaScreen) {
+        // The host sets the whole block at once, right before its draw
+        if (tl_in_planes_override || !values || first != 0u || count <= kTqWordWhite) return;
+        if (st->layout_handle != layout.handle || layout_param != st->param_index) return;
+        if (!g_hdr_applied.load(std::memory_order_relaxed) || !g_last_sc_is_pq.load(std::memory_order_relaxed)) return;
+
+        const auto *words = static_cast<const uint32_t *>(values);
+        const uint32_t what = words[kTqWordWhat];
+        float white = 0.0f;
+        std::memcpy(&white, &words[kTqWordWhite], sizeof(white));
+        if ((what & kTqCovered) == 0u || !(white > 0.0f)) return;
+
+        // `white` belongs to the interface alone unless the picture is brought to it too or Tequila grades with it.
+        uint32_t word = UINT32_MAX;
+        if ((what & kTqInLight) != 0u && count >= kTqWordsWithLight) word = kTqWordShines;
+        else if ((what & kTqOverIsPlain) != 0u && (what & (kTqUnderIsPlain | kTqRenoDx)) == 0u) word = kTqWordWhite;
+        if (word == UINT32_MAX) return;
+
+        g_planes_ui_draw_count.fetch_add(1, std::memory_order_relaxed);
+        const RenoDXShaderData data = read_shader_data_lockfree();
+        if (data.flags > 0.5f && data.ui_nits > 0.5f) {
+            tl_in_planes_override = true;
+            cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, layout_param, word, 1u, &data.ui_nits);
+            tl_in_planes_override = false;
+        }
+        return;
+    }
 
     if (st->kind == kShaderLarpPlanesUi || st->kind == kShaderLarpPlanesBase) {
         if (tl_in_planes_override || !values || count < 2u) return;
@@ -2979,7 +3063,7 @@ void on_push_descriptors(reshade::api::command_list *cmd_list, reshade::api::sha
     if ((stages & reshade::api::shader_stage::pixel) == static_cast<reshade::api::shader_stage>(0)) return;
     auto *st = cmd_list->get_private_data<ActiveCmdPso>();
     if (!st || !st->active || !st->is_root_cbv) return;
-    if (st->kind == kShaderLarpPlanesUi || st->kind == kShaderLarpPlanesBase) return;
+    if (is_host_compositor(st->kind)) return;
     if (st->layout_handle == layout.handle && layout_param == st->param_index) {
         // Host (e.g. LMB hdr_join) just bound its own b13/space50 Root CBV; immediately override with RenoDX's CBV.
         bind_renodx_constants(cmd_list, layout, st->param_index, st->kind, true);
@@ -2989,7 +3073,7 @@ void on_push_descriptors(reshade::api::command_list *cmd_list, reshade::api::sha
 bool on_draw(reshade::api::command_list *cmd_list, uint32_t, uint32_t, uint32_t, uint32_t) {
     auto *st = cmd_list ? cmd_list->get_private_data<ActiveCmdPso>() : nullptr;
     if (st && st->active && st->is_root_cbv &&
-        st->kind != kShaderLarpPlanesUi && st->kind != kShaderLarpPlanesBase) {
+        !is_host_compositor(st->kind)) {
         bind_renodx_constants(cmd_list, {st->layout_handle}, st->param_index, st->kind, true);
     }
     return false;
@@ -3002,7 +3086,7 @@ bool on_draw_indirect(reshade::api::command_list *cmd_list, reshade::api::indire
 bool on_draw_indexed(reshade::api::command_list *cmd_list, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {
     auto *st = cmd_list ? cmd_list->get_private_data<ActiveCmdPso>() : nullptr;
     if (st && st->active && st->is_root_cbv &&
-        st->kind != kShaderLarpPlanesUi && st->kind != kShaderLarpPlanesBase) {
+        !is_host_compositor(st->kind)) {
         bind_renodx_constants(cmd_list, {st->layout_handle}, st->param_index, st->kind, true);
     }
     return false;
@@ -3151,7 +3235,7 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
     const char *abi_tag = (active_abi == kAbiLmbUldc) ? " [LMB ULDC]"
                         : ((active_abi == kAbiLmbT252) ? " [LMB]"
                         : ((active_abi == kAbiVodkaPromoted) ? " [Vodka]"
-                        : ((active_abi == kAbiTequilaPromoted) ? " [Tequila]"
+                        : ((active_abi == kAbiTequilaPromoted) ? " [Tequila/Darner]"
                         : ((active_abi == kAbiLmbPc) ? " [LMB Bindless]" : ""))));
     if (g_host_b13_too_small.load(std::memory_order_relaxed)) {
         ImGui::TextColored(ImVec4(1.00f, 0.35f, 0.25f, 1.0f),

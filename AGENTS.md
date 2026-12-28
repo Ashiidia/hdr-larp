@@ -12,7 +12,7 @@ kinds of pixel shader, and swaps in its own versions:
 |---|---|---|
 | Composite (12 variants) | see [Reference](#reference) | pre-UI tone mapping |
 | PQ output | `6c948c6e56430fb7`, `76cf21306691cd0c` | final HDR10 encode |
-| HDR UI | `886e627be0526323`, `6cf64d35bc433830` | UI brightness (LMB 0.9 uses its own 2-plane compositor, hooked separately) |
+| HDR UI | `886e627be0526323`, `6cf64d35bc433830` | UI brightness (LMB 0.9, native tequila and Darner use their own 2-plane compositors, hooked separately) |
 
 The *maths* in these programs is the same across forks. What changes is the **binding ABI**: which registers, spaces, root
 parameters or heap IDs supply the same textures and constants. So a fix is normally: identify the new ABI, retarget the existing
@@ -41,6 +41,16 @@ host's if it already has one.
 
 Tables are named by byte offset: `A+672`, `B+1344`. These offsets are the stable identity of each input across forks, so describe
 every new layout in terms of them.
+
+### Host interface compositors
+
+Where the host keeps the interface in a plane of its own, the title's UI program is created but never bound: the overlay stays on
+**HDR UI Hook: Loaded** and UI Brightness does nothing. The host's compositor is then steered through its root constants, not replaced:
+
+- larp/LMB `planes.rs`: SM5, up to 8 constants, found by its PQ constants (`matches_larp_planes_ps`).
+- native tequila and Darner `screen.hlsl` (`texel`): SM6.6, 21 (tequila) or 19 (Darner) constants at `b0`, found by exact hash (`kKnownTequilaScreens`). `what` (word 2) says
+  whether the interface's white is `white` (word 3) or `shines` (word 16, tequila only). A new version logs a warning with its size and hash; check the
+  constant order in `screen.rs` before adding it.
 
 ## Process
 
