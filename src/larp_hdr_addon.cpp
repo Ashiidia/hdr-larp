@@ -177,6 +177,7 @@ enum ShaderAbi : uint8_t {
     kAbiLmbUldc       = 1, // b0/b1 space3 flat tables, packed shifts, global s0..s26 (s2/s3/s0)
     kAbiLmbT252       = 2, // b0/space0 (compact ud[0]), t252 packed shifts (no t253), global s0..s26
     kAbiVodkaPromoted = 3, // b128..b130/t128..t130 space1 + t0..tN space2 promoted bindings, s0..s2
+    kAbiTequilaPromoted = 4, // PS_Composite only: as Vodka, plus the B+160 vignette LUT at t6 (later tN are one higher)
 };
 
 struct LayoutInfo {
@@ -463,6 +464,8 @@ struct DxilAnalysis {
     bool has_lmb_space2_cbv = false;
     bool has_lmb_space4 = false;
     bool uses_resource_heap = false;
+    bool has_discard = false;     // promoted space1/space2 ABI only
+    bool has_vignette_lut = false; // promoted space1/space2 ABI only: B+160 bound at t6 (Tequila)
     uint32_t vodka_3d_mask = 0;
     uint32_t heap_view_slot = 0;
 };
@@ -576,6 +579,11 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
         }
     }
     if (!bc || bc_sz < 4u) return out;
+
+    // dxc writes a zero integer as CST_CODE_NULL and ResBind / ResourceProperties as abbreviated arrays; larp-shader's own
+    // writer does neither. dxc also keeps these constants in the function's own block. Decode all of it for the promoted
+    // ABI, where Tequila mixes hand-written (dxc) and translated programs.
+    const bool promoted_abi = out.has_vk_cb128 && out.has_vk_space2;
 
     DxilBitReader r{bc, bc_sz * 8u, 0, false};
     std::unordered_map<uint32_t, std::vector<std::vector<BcAbbrevOp>>> block_info_abbrevs;
@@ -713,10 +721,13 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                             const uint64_t n = r.vbr(6);
                             if (oi + 1 >= ops.size() || n > 65536) { r.eof = true; return; }
                             const auto &eop = ops[++oi];
+                            const bool keep = promoted_abi && cur_bid == 11 && n <= 4u;
                             for (uint64_t k = 0; k < n && !r.eof; ++k) {
-                                if (eop.kind == 1u) r.read(eop.arg);
-                                else if (eop.kind == 2u) r.vbr(eop.arg);
-                                else if (eop.kind == 4u) r.read(6);
+                                uint64_t v = 0;
+                                if (eop.kind == 1u) v = r.read(eop.arg);
+                                else if (eop.kind == 2u) v = r.vbr(eop.arg);
+                                else if (eop.kind == 4u) v = r.read(6);
+                                if (keep) rec.push_back(v);
                             }
                         } else if (op.kind == 4u) rec.push_back(r.read(6));
                         else if (op.kind == 5u) {
@@ -736,10 +747,12 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                 } else if (cur_bid == 11) {
                     if (code != 1u) {
                         const int64_t cur_cid = in_fn ? fn_inst_idx : val_idx;
+                        const bool track_consts = !in_fn || promoted_abi;
+                        if (code == 2u && promoted_abi) small_consts[cur_cid] = 0; // CST_CODE_NULL
                         if (code == 4u && !rec.empty()) {
                             const uint64_t v = rec[0];
                             const int64_t sv = (v & 1ULL) ? -static_cast<int64_t>(v >> 1) : static_cast<int64_t>(v >> 1);
-                            if (!in_fn && sv >= 0 && sv <= 255) {
+                            if (track_consts && sv >= 0 && sv <= 255) {
                                 small_consts[cur_cid] = static_cast<int32_t>(sv);
                             }
                             if (sv == 320) out.has_nmb = true;
@@ -765,7 +778,7 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                             // CST_CODE_FLOAT: exact IEEE-754 float constants (1.6f & 0.9f unique to film grain Noise)
                             if (rec[0] == 0x3FCCCCCDULL) has_const_1_6 = true;
                             else if (rec[0] == 0x3F666666ULL) has_const_0_9 = true;
-                        } else if (code == 7u && !in_fn && (rec.size() == 4u || rec.size() == 2u)) {
+                        } else if (code == 7u && track_consts && (rec.size() == 4u || rec.size() == 2u)) {
                             auto get_sc = [&](uint64_t cid) -> int32_t {
                                 auto it = small_consts.find(static_cast<int64_t>(cid));
                                 return (it != small_consts.end()) ? it->second : -1;
@@ -832,7 +845,9 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                             auto it_op = small_consts.find(a0);
                             if (it_op != small_consts.end()) {
                                 const int32_t dxop = it_op->second;
-                                if (dxop == 218) {
+                                if (dxop == 82) {
+                                    out.has_discard = true;
+                                } else if (dxop == 218) {
                                     auto it_hv = hv_const_ids.find(a1);
                                     if (it_hv != hv_const_ids.end()) {
                                         const uint32_t c = it_hv->second;
@@ -936,7 +951,10 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
     if (out.has_vk_cb128 && out.has_vk_space2) {
         // Vodka 0.8+ Promoted space1/space2 ABI: exact 32-bit Texture3D bitmask identifies all 12 PS_Composite variants
         out.has_dm = out.has_nmb = out.has_mlut = out.has_noise = false;
-        switch (vodka_3d_mask) {
+        // Tequila also binds the B+160 vignette LUT (Texture1D) at t6, below every Texture3D, so its mask is Vodka's
+        // shifted by one. No shifted mask equals an unshifted one; bit 6 (B+192) is set in all of Vodka's.
+        out.has_vignette_lut = (vodka_3d_mask & 0xFFu) == 0x80u;
+        switch (out.has_vignette_lut ? (vodka_3d_mask >> 1u) : vodka_3d_mask) {
             case 0x00010B40u: out.has_comp_sig = true; break;
             case 0x00021340u: out.has_comp_sig = true; out.has_dm = true; break;
             case 0x00021640u: out.has_comp_sig = true; out.has_nmb = true; break;
@@ -2299,6 +2317,29 @@ void select_composite_dxil(uint8_t variant_flags, uint8_t abi, const void *&out_
                 default: out_code = kRenoDxCompPlainVodka; out_size = sizeof(kRenoDxCompPlainVodka); break;
             }
         }
+    } else if (abi == kAbiTequilaPromoted) {
+        if (variant_flags & 4u) {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompMLUTDMTequila; out_size = sizeof(kRenoDxCompMLUTDMTequila); break;
+                case 2u: out_code = kRenoDxCompMLUTNMBTequila; out_size = sizeof(kRenoDxCompMLUTNMBTequila); break;
+                case 3u: out_code = kRenoDxCompMLUTNMBDMTequila; out_size = sizeof(kRenoDxCompMLUTNMBDMTequila); break;
+                default: out_code = kRenoDxCompMLUTTequila; out_size = sizeof(kRenoDxCompMLUTTequila); break;
+            }
+        } else if (variant_flags & 8u) {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompNoiseDMTequila; out_size = sizeof(kRenoDxCompNoiseDMTequila); break;
+                case 2u: out_code = kRenoDxCompNoiseNMBTequila; out_size = sizeof(kRenoDxCompNoiseNMBTequila); break;
+                case 3u: out_code = kRenoDxCompNoiseNMBDMTequila; out_size = sizeof(kRenoDxCompNoiseNMBDMTequila); break;
+                default: out_code = kRenoDxCompNoiseTequila; out_size = sizeof(kRenoDxCompNoiseTequila); break;
+            }
+        } else {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompDMTequila; out_size = sizeof(kRenoDxCompDMTequila); break;
+                case 2u: out_code = kRenoDxCompNMBTequila; out_size = sizeof(kRenoDxCompNMBTequila); break;
+                case 3u: out_code = kRenoDxCompNMBDMTequila; out_size = sizeof(kRenoDxCompNMBDMTequila); break;
+                default: out_code = kRenoDxCompPlainTequila; out_size = sizeof(kRenoDxCompPlainTequila); break;
+            }
+        }
     } else {
         RDX_PICK_COMP(kRenoDxComp)
     }
@@ -2448,6 +2489,10 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
             }
         }
 
+        // Tequila's quad-mask pixel programs share these signatures but lay out their user data differently and discard
+        // pixels, which the replacements do not. They only draw world passes; leave them alone.
+        if (dx_info.parsed && dx_info.has_vk_cb128 && dx_info.has_vk_space2 && dx_info.has_discard) return false;
+
         LayoutInfo linfo{};
         {
             std::shared_lock<std::shared_mutex> lock(g_layout_mutex);
@@ -2464,7 +2509,7 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
         uint8_t abi = linfo.abi;
         if (dx_info.parsed) {
             if (dx_info.has_vk_cb128 && dx_info.has_vk_space2) {
-                abi = kAbiVodkaPromoted;
+                abi = (kind == kShaderComposite && dx_info.has_vignette_lut) ? kAbiTequilaPromoted : kAbiVodkaPromoted;
             } else if (kind == kShaderComposite) {
                 if (dx_info.has_space3_a && dx_info.has_space3_b) abi = kAbiLmbUldc;
                 else if (dx_info.has_t252 && !dx_info.has_t253 && dx_info.has_global_samplers) abi = kAbiLmbT252;
@@ -2475,7 +2520,9 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
                 else abi = kAbiClassic;
             }
         }
-        if (abi != kAbiClassic) {
+        // PQ and UI layouts are the same in Vodka and Tequila, so only the composite tells which host this is.
+        if (abi != kAbiClassic &&
+            !(abi == kAbiVodkaPromoted && g_active_abi.load(std::memory_order_relaxed) == kAbiTequilaPromoted)) {
             g_active_abi.store(abi, std::memory_order_relaxed);
         }
 
@@ -3003,7 +3050,8 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
     const uint8_t active_abi = g_active_abi.load(std::memory_order_relaxed);
     const char *abi_tag = (active_abi == kAbiLmbUldc) ? " [LMB ULDC]"
                         : ((active_abi == kAbiLmbT252) ? " [LMB]"
-                        : ((active_abi == kAbiVodkaPromoted) ? " [Vodka]" : ""));
+                        : ((active_abi == kAbiVodkaPromoted) ? " [Vodka]"
+                        : ((active_abi == kAbiTequilaPromoted) ? " [Tequila]" : "")));
     if (g_host_b13_too_small.load(std::memory_order_relaxed)) {
         ImGui::TextColored(ImVec4(1.00f, 0.35f, 0.25f, 1.0f),
                            "WARNING: Host built-in hdr_tonemap is active (<30 DW) - set hdr_tonemap = off & restart!");

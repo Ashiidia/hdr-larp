@@ -1564,8 +1564,12 @@ def transform_ui_abi(src: str, abi: str) -> str:
     return src
 
 
-def transform_composite_vodka(src: str, has_dm: bool, has_nmb: bool, has_mlut: bool, has_noise: bool) -> str:
-    """Transform a Classic PS_Composite HLSL shader to Vodka 0.8+ Promoted space1/space2 ABI."""
+def transform_composite_vodka(src: str, has_dm: bool, has_nmb: bool, has_mlut: bool, has_noise: bool, has_vignette_lut: bool = False) -> str:
+    """Transform a Classic PS_Composite HLSL shader to Vodka 0.8+ Promoted space1/space2 ABI.
+
+    has_vignette_lut: Tequila keeps the B+160 vignette LUT that Vodka strips. It takes t6, so every later register is one
+    higher (verified 12/12 against the binding data in Tequila 0.8.1's render.pack).
+    """
     # Exact Vodka promoted space2 register layout (verified 12/12 against Vodka 0.8.1 DXILs):
     # t0..t5 are fixed; t6..tN are remaining Table B textures in ascending byte-offset order.
     tex_decls = [
@@ -1577,6 +1581,7 @@ def transform_composite_vodka(src: str, has_dm: bool, has_nmb: bool, has_mlut: b
         "Buffer<float4>         vk_b32  : register(t5, space2);",
     ]
     b_entries = [
+        (160,  "Texture1D<float4>", has_vignette_lut),
         (192,  "Texture3D<float4>", True),
         (224,  "Texture2D<float4>", has_mlut),
         (256,  "Texture2D<float4>", True),
@@ -1747,12 +1752,14 @@ def transform_composite_vodka(src: str, has_dm: bool, has_nmb: bool, has_mlut: b
     src = src.replace("        uint _2345 = min(_9.Load(((_499 + 32u) >> 5u) << 2u), 999999u);\n", "")
     src = src.replace("heap_buf(_2345)", "vk_b32")
 
-    # Skip B+160 post-tonemap vignette LUT (stripped in Vodka vignette=off; avoids extra tN mismatch)
-    src = src.replace(
-        "heap_tex1d(min(_9.Load(((_499 + 160u) >> 5u) << 2u), 999999u)).Sample(_13, saturate(((_3553 == 0.0f) || (_3522 == 0.0f)) ? 0.0f : _245))",
-        "float4(0.0f, 0.0f, 0.0f, 0.0f)",
-        1,
-    )
+    # B+160 post-tonemap vignette LUT: bound by Tequila, stripped in Vodka vignette=off (skipped there to avoid a tN mismatch)
+    vig_handle = "heap_tex1d(min(_9.Load(((_499 + 160u) >> 5u) << 2u), 999999u))"
+    vig_sample = vig_handle + ".Sample(_13, saturate(((_3553 == 0.0f) || (_3522 == 0.0f)) ? 0.0f : _245))"
+    assert vig_sample in src, "vodka b160 vignette anchor missing"
+    if has_vignette_lut:
+        src = src.replace(vig_handle, b_syms[160], 1)
+    else:
+        src = src.replace(vig_sample, "float4(0.0f, 0.0f, 0.0f, 0.0f)", 1)
 
     # Replace LUT2 slot var and MLUT loop sample
     src = src.replace("            uint rdx_lut_slot = min(_9.Load(((_499 + 992u) >> 5u) << 2u), 999999u);\n", "")
@@ -1987,6 +1994,8 @@ for sym, fname, has_dm, has_nmb, has_mlut, has_noise in variants:
     all_syms.append(sym + "LmbT252")
     compiled[sym + "Vodka"] = compile_hlsl(transform_composite_vodka(hlsl, has_dm, has_nmb, has_mlut, has_noise), fname + "_vodka")
     all_syms.append(sym + "Vodka")
+    compiled[sym + "Tequila"] = compile_hlsl(transform_composite_vodka(hlsl, has_dm, has_nmb, has_mlut, has_noise, has_vignette_lut=True), fname + "_tequila")
+    all_syms.append(sym + "Tequila")
 
 compiled["kRenoDxPq6c94"] = compile_hlsl(PQ_6C94_HLSL, "6c948c6e56430fb7_renodx")
 compiled["kRenoDxPq6c94Uldc"] = compile_hlsl(transform_pq_abi(PQ_6C94_HLSL, "uldc"), "6c948c6e56430fb7_renodx_uldc")
