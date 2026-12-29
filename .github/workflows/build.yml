@@ -1,0 +1,16 @@
+name: Build larp-hdr
+on: [workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile addon
+        working-directory: src
+        run: build.cmd
+      - name: Upload compiled addon
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-hdr-addon64
+          path: src/larp-hdr.addon64
