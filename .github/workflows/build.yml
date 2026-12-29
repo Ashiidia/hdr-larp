@@ -6,7 +6,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
       - name: Compile addon
+        shell: cmd
         working-directory: src
         run: build.cmd
       - name: Upload compiled addon
